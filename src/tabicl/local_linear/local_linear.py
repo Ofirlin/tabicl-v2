@@ -2,7 +2,48 @@ import torch
 import torch.nn.functional as F
 from tabicl.model.inference_config import InferenceConfig
 
-def LocalLinearPredict(x, X_tr, y_tr, E_tr, model, k, tau, lambda_, alpha):
+def fast_ista(X, y, W, lambda_l1, lambda_l2, max_iter=100, tol=1e-4):
+    """
+    Solves min_beta 0.5 * ||W^{1/2} (X beta - y)||^2 + lambda_l2 * ||beta||_2^2 + lambda_l1 * ||beta||_1
+    """
+    # Objective: 0.5 * (X beta - y)^T W (X beta - y) + ...
+    # Gradient of smooth part w.r.t beta: X^T W (X beta - y) + 2 * lambda_l2 * beta
+    device = X.device
+    D = X.shape[1]
+    beta = torch.zeros(D, device=device)
+
+    # Precompute X^T W X and X^T W y
+    XT_W_X = X.T @ W @ X
+    XT_W_y = X.T @ W @ y
+
+    # Lipschitz constant of the gradient (max eigenvalue of Hessian)
+    # Hessian = X^T W X + 2 * lambda_l2 * I
+    # We can estimate max eigenvalue using power iteration or just trace
+    L = torch.linalg.matrix_norm(XT_W_X, ord=2) + 2 * lambda_l2
+    t = 1.0 / L
+
+    for i in range(max_iter):
+        beta_old = beta.clone()
+        # Gradient descent step
+        grad = XT_W_X @ beta - XT_W_y + 2 * lambda_l2 * beta
+        beta = beta - t * grad
+
+        # Proximal step (Soft Thresholding) for L1
+        # threshold = t * lambda_l1
+        # However, we don't penalize the bias term (the last element) usually,
+        # but for simplicity we can just apply it to all or all but last.
+        # Let's not penalize the bias term (last element of beta)
+        threshold = t * lambda_l1
+
+        # Soft thresholding
+        beta[:-1] = torch.sign(beta[:-1]) * torch.clamp(torch.abs(beta[:-1]) - threshold, min=0.0)
+
+        if torch.max(torch.abs(beta - beta_old)) < tol:
+            break
+
+    return beta
+
+def LocalLinearPredict(x, X_tr, y_tr, E_tr, model, k, tau, lambda_, alpha, l1_ratio=0.0):
     """
     Algorithm LocalLinearPredict
 
@@ -14,8 +55,9 @@ def LocalLinearPredict(x, X_tr, y_tr, E_tr, model, k, tau, lambda_, alpha):
         model     : pretrained TabPFN-like model (e.g. TabICL)
         k         : number of neighbors
         tau       : kernel bandwidth
-        lambda_   : ridge regularization
+        lambda_   : regularization strength (total)
         alpha     : mixture weight
+        l1_ratio  : ratio of l1 regularization (0.0 = Ridge, 1.0 = Lasso)
 
     Output:
         pred_loc  : local prediction
@@ -84,7 +126,10 @@ def LocalLinearPredict(x, X_tr, y_tr, E_tr, model, k, tau, lambda_, alpha):
     # 3. For each i in N:
     #        w_i <- exp(-||E_tr[i] - e||^2 / tau^2)
     # Note: ||E_tr[i] - e||^2 is just distances[N_indices]
-    w_vals = torch.exp(-topk_dist / (tau**2)) # (k,)
+    # Subtract minimum distance to prevent underflow before exponentiation (stabilization)
+    scaled_dist = topk_dist / (tau**2)
+    min_dist = torch.min(scaled_dist)
+    w_vals = torch.exp(-(scaled_dist - min_dist)) # (k,)
 
     # 4. Form:
     #        X_N <- X_tr[N]
@@ -107,16 +152,21 @@ def LocalLinearPredict(x, X_tr, y_tr, E_tr, model, k, tau, lambda_, alpha):
     x_bias = torch.cat([x, torch.ones(1, device=device)])
 
     I = torch.eye(X_N_bias.shape[1], device=device)
-    inv_XT_W_X = torch.linalg.inv(X_N_bias.T @ W @ X_N_bias + lambda_ * I)
+    # We use lambda_l2 for the ridge part of the closed form inversion if l1_ratio == 0
+    # The actual fast_ista handles its own lambda_l2
+    inv_XT_W_X = torch.linalg.inv(X_N_bias.T @ W @ X_N_bias + (lambda_ * (1 - l1_ratio)) * I)
+
+    # Define regularization parameters
+    lambda_l1 = lambda_ * l1_ratio
+    lambda_l2 = lambda_ * (1 - l1_ratio)
 
     if is_regression:
         # 5. If regression:
-        #        beta <- (X_N^T W X_N + lambda I)^(-1) X_N^T W y_N
-        #        pred_loc <- x^T beta
-        #        pred_tab <- model regression prediction at x
-        #        pred_hyb <- alpha * pred_tab + (1 - alpha) * pred_loc
         y_N_f = y_N.float()
-        beta = inv_XT_W_X @ X_N_bias.T @ W @ y_N_f
+        if l1_ratio > 0.0:
+            beta = fast_ista(X_N_bias, y_N_f, W, lambda_l1, lambda_l2)
+        else:
+            beta = inv_XT_W_X @ X_N_bias.T @ W @ y_N_f
         pred_loc = x_bias @ beta
         pred_hyb = alpha * pred_tab + (1 - alpha) * pred_loc
     else:
@@ -134,7 +184,10 @@ def LocalLinearPredict(x, X_tr, y_tr, E_tr, model, k, tau, lambda_, alpha):
         beta_c_list = []
         for c in range(C):
             z_c = (y_N == c).float()
-            beta_c = inv_XT_W_X @ X_N_bias.T @ W @ z_c
+            if l1_ratio > 0.0:
+                beta_c = fast_ista(X_N_bias, z_c, W, lambda_l1, lambda_l2)
+            else:
+                beta_c = inv_XT_W_X @ X_N_bias.T @ W @ z_c
             s_c = x_bias @ beta_c
             s_c_list.append(s_c)
             beta_c_list.append(beta_c)

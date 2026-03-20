@@ -62,7 +62,12 @@ class TabICLBaseEstimator(BaseEstimator):
     def _resolve_device(self) -> None:
         """Resolve the target device from the init parameter."""
         if self.device is None:
-            self.device_ = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            if torch.cuda.is_available():
+                self.device_ = torch.device("cuda")
+            elif torch.backends.mps.is_available():
+                self.device_ = torch.device("mps")
+            else:
+                self.device_ = torch.device("cpu")
         elif isinstance(self.device, str):
             self.device_ = torch.device(self.device)
         else:

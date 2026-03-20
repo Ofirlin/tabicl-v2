@@ -722,7 +722,12 @@ class InferenceManager:
 
         # Setup device
         if device is None:
-            self.exe_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            if torch.cuda.is_available():
+                self.exe_device = torch.device("cuda")
+            elif torch.backends.mps.is_available():
+                self.exe_device = torch.device("mps")
+            else:
+                self.exe_device = torch.device("cpu")
         elif isinstance(device, str):
             self.exe_device = torch.device(device)
         else:
